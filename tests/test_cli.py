@@ -26,7 +26,7 @@ def test_resolve_mistralrs_prefers_the_given_path_and_fails_loud(tmp_path, monke
     binary.write_text("")
     assert satoru.resolve_mistralrs(str(binary)) == str(binary)
     monkeypatch.setattr(satoru.shutil, "which", lambda _: None)
-    monkeypatch.setattr(satoru, "HOME", tmp_path / "empty")
+    monkeypatch.setenv("SATORU_HOME", str(tmp_path / "empty"))
     with pytest.raises(SystemExit, match="mistral.rs not found"):
         satoru.resolve_mistralrs(None)
 
@@ -42,6 +42,24 @@ def test_download_model_skips_files_already_there(tmp_path, monkeypatch):
     satoru.download_model("any/repo", tmp_path)
 
 
+def test_download_model_names_the_missing_file(tmp_path, monkeypatch):
+    (tmp_path / "tokenizer.json").write_text("x")
+    asked = []
+
+    def fake_urlopen(request, timeout):
+        asked.append(request.full_url)
+        if request.full_url.endswith("chat_template.jinja"):
+            return io.BytesIO(b"template")
+        raise satoru.urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(satoru.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(SystemExit, match=f"any/repo has no file {satoru.MODEL_FILE}"):
+        satoru.download_model("any/repo", tmp_path)
+    assert [u.rsplit("/", 1)[1] for u in asked] == ["chat_template.jinja", satoru.MODEL_FILE]
+    assert (tmp_path / "chat_template.jinja").read_text() == "template"
+    assert not list(tmp_path.glob("*.part"))
+
+
 def test_hook_spawns_a_detached_remember_on_the_transcript(tmp_path, monkeypatch):
     started = []
 
@@ -49,19 +67,19 @@ def test_hook_spawns_a_detached_remember_on_the_transcript(tmp_path, monkeypatch
         def __init__(self, argv, **kwargs):
             started.append((argv, kwargs))
 
-    monkeypatch.setattr(satoru, "HOME", tmp_path)
+    monkeypatch.setenv("SATORU_HOME", str(tmp_path))
     monkeypatch.setattr(satoru.subprocess, "Popen", FakePopen)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"transcript_path": "/s/x.jsonl"})))
-    assert satoru.main(["remember", "--from-hook", "--root", str(tmp_path / "notes")]) == 0
+    assert satoru.main(["remember", "--from-hook", "--url", "http://127.0.0.1:9"]) == 0
     ((argv, kwargs),) = started
     assert argv[argv.index("--transcript") + 1] == "/s/x.jsonl"
-    assert argv[argv.index("--root") + 1] == str(tmp_path / "notes")
+    assert argv[argv.index("--url") + 1] == "http://127.0.0.1:9"
     assert kwargs["start_new_session"] is True
     assert "/s/x.jsonl" in (tmp_path / "remember.log").read_text()
 
 
 def test_hook_without_a_transcript_fails(tmp_path, monkeypatch):
-    monkeypatch.setattr(satoru, "HOME", tmp_path)
+    monkeypatch.setenv("SATORU_HOME", str(tmp_path))
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     assert satoru.main(["remember", "--from-hook"]) == 1
 

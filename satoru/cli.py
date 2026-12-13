@@ -1,11 +1,12 @@
-"""satoru: agent memory on this machine. ``start`` serves the writer model with mistral.rs, ``mcp`` is the MCP
-server a harness launches over stdio, and ``remember`` stores one session, from a file or from a Claude Code
-SessionEnd hook."""
+"""satoru: agent memory on this machine. ``start`` serves the memory (MCP at /mcp) and the writer model (/v1) on
+one local port; ``mcp`` bridges a stdio harness to it; ``remember``, ``recall`` and ``history`` use it from the
+terminal, and ``remember --from-hook`` is the Claude Code SessionEnd hook."""
 
 import argparse
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -15,21 +16,33 @@ from pathlib import Path
 
 from satoru.chat import ChatClient
 from satoru.claude_sessions import render_session
-from satoru.mcp_server import MemoryServer, serve
+from satoru.mcp import McpHandler, rpc_error
+from satoru.memory import Memory, default_home
+from satoru.server import SatoruServer
 
-HOME = Path(os.environ.get("SATORU_HOME") or Path.home() / ".satoru")
-REPO = "the-Xy/satoru-ministral3-8b-GGUF"
+REPO = "go-geta/satoru-ministral3-8b-v2-GGUF"
 MODEL_FILE = "model-Q4_K_M.gguf"
 MODEL_FILES = ("tokenizer.json", "chat_template.jinja", MODEL_FILE)
-PORT = 1234
+PORT = 7272
+URL = f"http://127.0.0.1:{PORT}"
 # 16 GB Apple silicon gives Metal about 7 GB: the 5.2 GB model fits with an 8,192-token window, prefill in
 # 1,024-token chunks and no paged-attention cache, which reserves its whole pool up front.
 CONTEXT = 8192
 PREFILL_CHUNK = 1024
 SERVED_MODEL = "default"
-# About 3,000 tokens of session, so the notes, the instructions and the answer fit in CONTEXT.
+# About 3,000 tokens of session, so the listing, the instructions and the ops fit in CONTEXT.
 TRANSCRIPT_CHARS = 12000
 WRITER_TIMEOUT = 900
+
+
+def home() -> Path:
+    return default_home()
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def build_mistralrs_argv(binary: str, models: Path, port: int) -> list[str]:
@@ -45,7 +58,7 @@ def build_mistralrs_argv(binary: str, models: Path, port: int) -> list[str]:
 
 def resolve_mistralrs(given: str | None) -> str:
     """The mistral.rs binary: ``given``, else ``mistralrs`` on PATH, else ``$SATORU_HOME/bin/mistralrs``."""
-    for candidate in (given, shutil.which("mistralrs"), str(HOME / "bin" / "mistralrs")):
+    for candidate in (given, shutil.which("mistralrs"), str(home() / "bin" / "mistralrs")):
         if candidate and Path(candidate).is_file():
             return candidate
     raise SystemExit(
@@ -67,8 +80,14 @@ def download_model(repo: str, models: Path) -> None:
         if token:
             request.add_header("Authorization", f"Bearer {token}")
         partial = target.with_suffix(target.suffix + ".part")
-        with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as out:
-            shutil.copyfileobj(response, out, length=1 << 22)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as out:
+                shutil.copyfileobj(response, out, length=1 << 22)
+        except urllib.error.HTTPError as err:
+            partial.unlink(missing_ok=True)
+            if err.code == 404:
+                raise SystemExit(f"{repo} has no file {name} (HTTP 404): check --repo.") from None
+            raise SystemExit(f"downloading {repo}/{name} failed with HTTP {err.code}.") from None
         partial.rename(target)
 
 
@@ -90,29 +109,80 @@ def wait_healthy(url: str, process: subprocess.Popen, timeout: float = 600) -> N
 
 
 def start(args: argparse.Namespace) -> int:
-    download_model(args.repo, args.models)
-    process = subprocess.Popen(build_mistralrs_argv(resolve_mistralrs(args.mistralrs), args.models, args.port))
+    process = None
+    if args.writer_url:
+        upstream, model = args.writer_url.rstrip("/").removesuffix("/v1"), args.writer_model
+    else:
+        models = home() / "models"
+        download_model(args.repo, models)
+        private = free_port()
+        upstream, model = f"http://127.0.0.1:{private}", SERVED_MODEL
+        process = subprocess.Popen(build_mistralrs_argv(resolve_mistralrs(args.mistralrs), models, private))
+    writer = ChatClient(f"{upstream}/v1", model, timeout=WRITER_TIMEOUT, max_retries=1)
+    server = SatoruServer(("127.0.0.1", args.port), McpHandler(Memory(home(), writer)), upstream)
     try:
-        wait_healthy(f"http://127.0.0.1:{args.port}", process)
-        print(f"satoru: writer ready at http://127.0.0.1:{args.port}/v1 (Ctrl+C stops it)", flush=True)
-        return process.wait()
+        if process is not None:
+            wait_healthy(upstream, process)
+        print(f"satoru: memory at http://127.0.0.1:{args.port}/mcp, writer at /v1 (Ctrl+C stops both)", flush=True)
+        server.serve_forever()
+        return 0
     except KeyboardInterrupt:
         return 0
     finally:
-        if process.poll() is None:
+        server.server_close()
+        if process is not None and process.poll() is None:
             process.terminate()
             process.wait(timeout=30)
 
 
-def build_server(args: argparse.Namespace) -> MemoryServer:
-    args.root.mkdir(parents=True, exist_ok=True)
-    writer = ChatClient(args.writer_url, args.writer_model, timeout=WRITER_TIMEOUT, max_retries=1)
-    return MemoryServer(args.root, writer)
+def post_mcp(url: str, line: str, timeout: float = 900) -> str | None:
+    """POST one JSON-RPC message to ``{url}/mcp``; the response text, ``None`` for a notification."""
+    request = urllib.request.Request(
+        f"{url.rstrip('/')}/mcp", data=line.encode(), headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return None if response.status == 202 else response.read().decode()
 
 
 def mcp(args: argparse.Namespace) -> int:
-    serve(build_server(args), sys.stdin, sys.stdout)
+    """Relay each stdin line to the server and write its answer as one line."""
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            reply = post_mcp(args.url, line)
+        except OSError as err:
+            try:
+                msg_id = json.loads(line).get("id")
+            except (json.JSONDecodeError, AttributeError):
+                msg_id = None
+            if msg_id is None:
+                continue
+            reply = json.dumps(
+                rpc_error(msg_id, -32000, f"satoru is not running at {args.url} ({err}): run satoru start.")
+            )
+        if reply is not None:
+            sys.stdout.write(json.dumps(json.loads(reply), ensure_ascii=False) + "\n")
+            sys.stdout.flush()
     return 0
+
+
+def call_tool(url: str, name: str, arguments: dict) -> tuple[str, bool]:
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    try:
+        reply = json.loads(post_mcp(url, json.dumps(message)) or "{}")
+    except OSError as err:
+        return f"satoru is not running at {url} ({err}): run satoru start.", True
+    if "error" in reply:
+        return reply["error"]["message"], True
+    result = reply["result"]
+    return result["content"][0]["text"], result["isError"]
+
+
+def _print_tool(url: str, name: str, arguments: dict) -> int:
+    text, failed = call_tool(url, name, arguments)
+    print(text, file=sys.stderr if failed else sys.stdout)
+    return 1 if failed else 0
 
 
 def remember(args: argparse.Namespace) -> int:
@@ -122,8 +192,15 @@ def remember(args: argparse.Namespace) -> int:
     if not text:
         print("satoru: the session holds nothing to remember")
         return 0
-    print(build_server(args).remember(text))
-    return 0
+    return _print_tool(args.url, "remember", {"transcript": text})
+
+
+def recall(args: argparse.Namespace) -> int:
+    return _print_tool(args.url, "recall", {"query": args.query})
+
+
+def history(args: argparse.Namespace) -> int:
+    return _print_tool(args.url, "history", {"entity": args.entity})
 
 
 def spawn_remember(hook: dict, args: argparse.Namespace) -> int:
@@ -133,10 +210,9 @@ def spawn_remember(hook: dict, args: argparse.Namespace) -> int:
     if not transcript:
         print("satoru: the hook input names no transcript_path", file=sys.stderr)
         return 1
-    HOME.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, "-m", "satoru.cli", "remember", "--transcript", transcript]
-    argv += ["--root", str(args.root), "--writer-url", args.writer_url, "--writer-model", args.writer_model]
-    with (HOME / "remember.log").open("a") as log:
+    home().mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-m", "satoru.cli", "remember", "--transcript", transcript, "--url", args.url]
+    with (home() / "remember.log").open("a") as log:
         log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {transcript}\n")
         log.flush()
         subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -146,26 +222,29 @@ def spawn_remember(hook: dict, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="satoru", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    up = commands.add_parser("start", help="download the writer if missing and serve it with mistral.rs")
-    up.add_argument("--repo", default=REPO, help="Hugging Face model repo of the GGUF writer")
-    up.add_argument("--models", type=Path, default=HOME / "models")
-    up.add_argument("--mistralrs", help="path of the mistralrs binary")
+    up = commands.add_parser("start", help="serve the memory and the writer model on one local port")
     up.add_argument("--port", type=int, default=PORT)
+    up.add_argument("--repo", default=REPO, help="Hugging Face model repo of the GGUF writer")
+    up.add_argument("--mistralrs", help="path of the mistralrs binary")
+    up.add_argument("--writer-url", help="an OpenAI-compatible writer to use instead of a local mistral.rs")
+    up.add_argument("--writer-model", default=SERVED_MODEL, help="the model name at --writer-url")
     up.set_defaults(run=start)
     for name, run, text in (
-        ("mcp", mcp, "the MCP server over stdio, for a harness to launch"),
-        ("remember", remember, "store one session in the notes"),
+        ("mcp", mcp, "bridge a stdio MCP client to the running server"),
+        ("remember", remember, "store one session"),
+        ("recall", recall, "print the memory rows that match a query"),
+        ("history", history, "print every row about one entity, with hashes"),
     ):
         command = commands.add_parser(name, help=text)
-        command.add_argument("--root", type=Path, default=HOME / "memory", help="the notes folder")
-        command.add_argument("--writer-url", default=f"http://127.0.0.1:{PORT}/v1")
-        command.add_argument("--writer-model", default=SERVED_MODEL)
+        command.add_argument("--url", default=URL, help="the running satoru server")
         command.set_defaults(run=run)
     remember_args = commands.choices["remember"]
     source = remember_args.add_mutually_exclusive_group(required=True)
     source.add_argument("--transcript", type=Path, help="a Claude Code session file (.jsonl)")
     source.add_argument("--from-hook", action="store_true", help="read a SessionEnd hook's JSON on stdin")
     remember_args.add_argument("--transcript-chars", type=int, default=TRANSCRIPT_CHARS)
+    commands.choices["recall"].add_argument("query")
+    commands.choices["history"].add_argument("entity")
     return parser
 
 
