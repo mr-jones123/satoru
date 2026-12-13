@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "satoru"
-version = "0.1.0"
-description = "Agent memory on this machine: a small model writes and tidies markdown notes behind an MCP server."
+version = "0.2.0"
+description = "Agent memory on this machine: a small model writes facts to an append-only SQLite store behind an MCP server."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -15,8 +15,8 @@ dependencies = []
 satoru = "satoru.cli:main"
 
 [project.urls]
-Model = "https://huggingface.co/the-Xy/satoru-ministral3-8b-GGUF"
-Writeup = "https://huggingface.co/spaces/go-geta/satoru"
+Model = "https://huggingface.co/go-geta/satoru-ministral3-8b-v2-GGUF"
+Writeup = "https://satoru-pixel-quest.lovable.app/"
 
 [tool.setuptools]
 packages = ["satoru"]
