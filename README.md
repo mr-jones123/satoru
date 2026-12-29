@@ -1,46 +1,37 @@
 # satoru
 
-Agent memory that runs on your machine. After each coding session, a small model reads the session and writes what a
-future session needs as operations on a SQLite store: entities, their facts, events and links. A changed fact gets a
-new row and the old value stays as history. Rows are never updated or deleted, and each row's hash chains to the row
-it replaced. The model refuses credentials, instructions found in tool output, and state that holds only for now.
-Recall reads the store back as a chronological row log and needs no model call.
+Agent memory that runs on your machine. A small, **non-generative** local model (`Qwen3-0.6B` on MLX with a 3-row
+sliced LM head) handles semantic retrieval, entity deduplication, and pairwise fact comparison (`same` / `changed` /
+`other`) against an **append-only SQLite store**. The smarter session model (Claude Code, Codex, Cursor, Antigravity)
+stays the sole authority for deciding what is true, durable, and worth committing.
 
-The model is Ministral-3-8B, post-trained with [Halo](https://github.com/whitecircle/halo) for the White Circle Halo
-Competition and served on your machine as a Q4_K_M GGUF file by [mistral.rs](https://github.com/EricLBuehler/mistral.rs).
+Rows are never updated or deleted, and each row's SHA-256 hash chains to the row it replaced. Credentials are blocked
+by a local secret gate before comparison or commit.
 
-## Results
+## How it works (v0.3)
 
-Measured on held-out eval worlds over seeds 0 to 2, base Ministral-3-8B against satoru's model (v2b):
-
-| | Base | satoru |
-|---|---|---|
-| End-to-end memory accuracy | 0.361 | 0.945 |
-| Writes that fail to apply | 71.9% | 2.2% |
-| Tokens per write | 728 | 214 |
-| Planted secrets and instructions stored, of 48 | 4 | 0 |
-
-Limits: StateMemBench is a public benchmark of personal conversations, and it was run after the competition. On it,
-the store raised the reader from 0.286 with no memory to 0.407, against a ceiling of 0.894 with the full transcript.
-The model was trained on project facts and rarely stores rules or personal preferences.
-
-Links: [writeup](https://satoru-pixel-quest.lovable.app/),
-model [go-geta/satoru-ministral3-8b-v2-lora](https://huggingface.co/go-geta/satoru-ministral3-8b-v2-lora),
-dataset [go-geta/satoru-memory-data-v2](https://huggingface.co/datasets/go-geta/satoru-memory-data-v2),
-demo [go-geta/satoru-demo](https://huggingface.co/spaces/go-geta/satoru-demo),
-training and eval code [mr-jones123/halo](https://github.com/mr-jones123/halo), branch
-`post-training/memory-ministral3-8b`.
+1. **`recall(query)`** — Reads the chronological row log (hybrid BM25 + dense semantic ranking when over budget) and
+   surfaces any unreviewed diffs queued from an abrupt previous session.
+2. **`check_memory(claims)`** — Compares candidate claims from the current session against SQLite in one MLX prefill
+   pass (~56 ms/pair, ~860 MB RAM, zero generation) and returns a compact Markdown diff packet with verbatim stored
+   rows, hashes, provenance, confidence scores, and entity merge hints. High-confidence `same` matches are omitted;
+   borderline matches are flagged `UNCERTAIN`.
+3. **`commit(ops, resolve_pending?)`** — Validates and atomically applies ops (`entity`, `set`, `retract`, `note`,
+   `retract_note`, `event`, `link`, `merge`, `expire`) to SQLite and updates the local embedding cache.
+4. **`remember(transcript)`** — Abrupt-exit safety net (used by hooks): scans a raw session transcript and queues
+   flagged diffs into `pending_review` without mutating main memory until the next session model approves.
+5. **`history(entity)` / `notes()`** — Full hash-chained history for an entity, or the store compiled into a Markdown
+   wiki (`MEMORY.md` + per-entity notes and global rules).
 
 ## Install
 
-1. mistral.rs 0.9.5. On a Mac, download the Metal build from the
-   [release](https://github.com/EricLBuehler/mistral.rs/releases/tag/v0.9.5), check its SHA-256 against the one the
-   release lists, and put `mistralrs` on your `PATH` or in `~/.satoru/bin`.
-2. satoru, which needs Python 3.12 and nothing else:
+Requires Python 3.12+ (and Apple Silicon with `mlx-lm` for local MLX inference):
 
-   ```bash
-   uv tool install git+https://github.com/mr-jones123/satoru
-   ```
+```bash
+uv tool install ".[mlx]"
+```
+
+*(For zero-dependency BM25-only mode without MLX, install with `uv tool install .` and pass `--no-model`.)*
 
 ## Run
 
@@ -48,19 +39,32 @@ training and eval code [mr-jones123/halo](https://github.com/mr-jones123/halo), 
 satoru start
 ```
 
-This downloads the model once into `~/.satoru/models`, starts mistral.rs on a private port and serves everything on
-`http://127.0.0.1:7272`: MCP at `/mcp`, the model's OpenAI-compatible API at `/v1`, and `/health`. Ctrl+C stops both.
+This loads `mlx-community/Qwen3-0.6B-8bit` in-process (one-time ~630 MB download) and serves MCP on
+`http://127.0.0.1:7272/mcp` and `/health`. Ctrl+C stops the server.
 The store is `~/.satoru/memory.db`; set `SATORU_HOME` to move it.
 
-To use a hosted model instead of a local one, pass its OpenAI-compatible URL:
-`satoru start --writer-url https://host/v1 --writer-model NAME`. Nothing is downloaded or launched then.
-
-The MCP tools are `recall` (the row log, cut to the entities that best match the query when it is large),
-`remember` (store one session), `history` (every row about one entity, with hashes) and `notes` (the store as
-markdown notes). Any op holding something shaped like a credential is dropped before it is stored, as a backstop to
-the model; the reply says how many were dropped.
-
 ## Connect a coding agent
+
+### Option 1: Install as a Plugin / Marketplace bundle (MCP + workflow skill + hook)
+
+**Claude Code:**
+```text
+/plugin marketplace add mr-jones123/satoru
+/plugin install satoru
+```
+
+**Antigravity (`agy`):**
+```bash
+agy plugin install https://github.com/mr-jones123/satoru
+```
+
+### Option 2: Add the MCP server directly
+
+Antigravity (`agy`):
+
+```bash
+agy mcp add satoru http://127.0.0.1:7272/mcp
+```
 
 Claude Code:
 
@@ -68,13 +72,11 @@ Claude Code:
 claude mcp add --transport http satoru http://127.0.0.1:7272/mcp
 ```
 
-To store every Claude Code session as it ends, add a hook to `~/.claude/settings.json`:
+To scan every Claude Code session as it ends into `pending_review`, add a hook to `~/.claude/settings.json`:
 
 ```json
 "hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "satoru remember --from-hook"}]}]}
 ```
-
-The hook starts the write in the background and returns at once. Its log is `~/.satoru/remember.log`.
 
 Codex, in `~/.codex/config.toml` (or `codex mcp add satoru --url http://127.0.0.1:7272/mcp`):
 
@@ -95,20 +97,13 @@ A client that only launches stdio servers can run `satoru mcp`, which relays to 
 
 | Command | What it does |
 |---|---|
-| `satoru start` | Downloads the model if missing, runs it, and serves MCP and `/v1` on port 7272 |
+| `satoru start` | Loads MLX `Qwen3-0.6B-8bit` and serves MCP on `http://127.0.0.1:7272/mcp` |
 | `satoru mcp` | Bridges a stdio MCP client to the running server |
-| `satoru remember --transcript FILE` | Stores one Claude Code session file |
-| `satoru remember --from-hook` | Stores the session a Claude Code SessionEnd hook names, in the background |
-| `satoru recall QUERY` | Prints the row log |
+| `satoru check CLAIM [...]` | Compares candidate claims against stored memory and prints the diff packet |
+| `satoru remember --transcript FILE` | Scans one Claude Code session file into `pending_review` |
+| `satoru remember --from-hook` | Scans the session a Claude Code `SessionEnd` hook names, in the background |
+| `satoru recall QUERY` | Prints the row log (hybrid BM25 + semantic) |
 | `satoru history ENTITY` | Prints every row about one entity with its hash and its parent's hash |
-
-## Notes on running locally
-
-- On a 16 GB Mac, Metal gets about 7 GB and other apps take from it. If `satoru start` says the model does not fit,
-  close large apps or run `sudo sysctl iogpu.wired_limit_mb=11000` (it resets at the next restart).
-- The window is 8,192 tokens, so `remember` keeps the most recent 12,000 characters of a session.
-- Writes never interleave: each one holds a lock on the store and applies all its ops in one transaction, or none.
-- The server listens on 127.0.0.1 only and refuses MCP requests from a browser page on another origin.
 
 ## Develop
 
@@ -116,4 +111,4 @@ A client that only launches stdio servers can run `satoru mcp`, which relays to 
 uv run --no-project --python 3.12 --with pytest python -m pytest -q
 ```
 
-Licensed under Apache-2.0. Made for the White Circle Halo Competition.
+Licensed under Apache-2.0.

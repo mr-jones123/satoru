@@ -16,6 +16,7 @@ from pathlib import Path
 
 from satoru.chat import ChatClient
 from satoru.claude_sessions import render_session
+from satoru.comparator import DEFAULT_MODEL, MlxQwenComparator
 from satoru.mcp import McpHandler, rpc_error
 from satoru.memory import Memory, default_home
 from satoru.server import SatoruServer
@@ -110,20 +111,23 @@ def wait_healthy(url: str, process: subprocess.Popen, timeout: float = 600) -> N
 
 def start(args: argparse.Namespace) -> int:
     process = None
+    upstream = None
+    writer = None
+    comparator = None
+
     if args.writer_url:
         upstream, model = args.writer_url.rstrip("/").removesuffix("/v1"), args.writer_model
-    else:
-        models = home() / "models"
-        download_model(args.repo, models)
-        private = free_port()
-        upstream, model = f"http://127.0.0.1:{private}", SERVED_MODEL
-        process = subprocess.Popen(build_mistralrs_argv(resolve_mistralrs(args.mistralrs), models, private))
-    writer = ChatClient(f"{upstream}/v1", model, timeout=WRITER_TIMEOUT, max_retries=1)
-    server = SatoruServer(("127.0.0.1", args.port), McpHandler(Memory(home(), writer)), upstream)
+        writer = ChatClient(f"{upstream}/v1", model, timeout=WRITER_TIMEOUT, max_retries=1)
+    elif not args.no_model:
+        comparator = MlxQwenComparator(args.model)
+        print(f"satoru: loading MLX comparator {args.model}...", flush=True)
+        comparator.load()
+
+    memory = Memory(home(), writer=writer, comparator=comparator)
+    server = SatoruServer(("127.0.0.1", args.port), McpHandler(memory), upstream)
     try:
-        if process is not None:
-            wait_healthy(upstream, process)
-        print(f"satoru: memory at http://127.0.0.1:{args.port}/mcp, writer at /v1 (Ctrl+C stops both)", flush=True)
+        mode = f"comparator={args.model}" if comparator else (f"writer={upstream}" if upstream else "no-model")
+        print(f"satoru: memory at http://127.0.0.1:{args.port}/mcp ({mode}; Ctrl+C stops)", flush=True)
         server.serve_forever()
         return 0
     except KeyboardInterrupt:
@@ -195,6 +199,10 @@ def remember(args: argparse.Namespace) -> int:
     return _print_tool(args.url, "remember", {"transcript": text})
 
 
+def check(args: argparse.Namespace) -> int:
+    return _print_tool(args.url, "check_memory", {"claims": args.claims})
+
+
 def recall(args: argparse.Namespace) -> int:
     return _print_tool(args.url, "recall", {"query": args.query})
 
@@ -222,22 +230,26 @@ def spawn_remember(hook: dict, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="satoru", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    up = commands.add_parser("start", help="serve the memory and the writer model on one local port")
+    up = commands.add_parser("start", help="serve the memory and the local MLX Qwen3 comparator on one local port")
     up.add_argument("--port", type=int, default=PORT)
-    up.add_argument("--repo", default=REPO, help="Hugging Face model repo of the GGUF writer")
-    up.add_argument("--mistralrs", help="path of the mistralrs binary")
-    up.add_argument("--writer-url", help="an OpenAI-compatible writer to use instead of a local mistral.rs")
+    up.add_argument("--model", default=DEFAULT_MODEL, help="MLX Qwen3 model id for the non-generative comparator")
+    up.add_argument("--no-model", action="store_true", help="start without loading a local comparator model (BM25 only)")
+    up.add_argument("--repo", default=REPO, help="legacy Hugging Face GGUF writer repo")
+    up.add_argument("--mistralrs", help="legacy path of the mistralrs binary")
+    up.add_argument("--writer-url", help="optional OpenAI-compatible legacy writer URL")
     up.add_argument("--writer-model", default=SERVED_MODEL, help="the model name at --writer-url")
     up.set_defaults(run=start)
     for name, run, text in (
         ("mcp", mcp, "bridge a stdio MCP client to the running server"),
-        ("remember", remember, "store one session"),
+        ("check", check, "compare candidate claims against stored memory"),
+        ("remember", remember, "scan one session transcript into pending review"),
         ("recall", recall, "print the memory rows that match a query"),
         ("history", history, "print every row about one entity, with hashes"),
     ):
         command = commands.add_parser(name, help=text)
         command.add_argument("--url", default=URL, help="the running satoru server")
         command.set_defaults(run=run)
+    commands.choices["check"].add_argument("claims", nargs="+", help="one or more candidate claims to check")
     remember_args = commands.choices["remember"]
     source = remember_args.add_mutually_exclusive_group(required=True)
     source.add_argument("--transcript", type=Path, help="a Claude Code session file (.jsonl)")

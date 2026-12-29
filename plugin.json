@@ -1,0 +1,6 @@
+{
+  "name": "satoru",
+  "description": "Local-first agent memory backed by an append-only SQLite store and a non-generative MLX Qwen3 comparator.",
+  "repository": "https://github.com/mr-jones123/satoru",
+  "homepage": "https://github.com/mr-jones123/satoru"
+}

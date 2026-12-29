@@ -108,6 +108,6 @@ def test_migrations_apply_to_an_older_database(tmp_path):
     conn.commit()
     conn.close()
     db = MemoryDB(path)
-    assert db.versions() == [1]
+    assert db.versions() == [1, 2]
     db.apply(FIRST, session=1, at="d")
-    assert MemoryDB(path).versions() == [1]
+    assert MemoryDB(path).versions() == [1, 2]

@@ -1,0 +1,17 @@
+{
+  "name": "satoru",
+  "owner": {
+    "name": "mr-jones123"
+  },
+  "metadata": {
+    "description": "Local-first persistent memory for coding agents (MLX Qwen3 comparator + append-only SQLite)."
+  },
+  "plugins": [
+    {
+      "name": "satoru",
+      "source": "./",
+      "description": "Connects your coding agent to Satoru MCP (recall, check_memory, commit, history, notes) with a shared-dreaming workflow skill and SessionEnd catch-up hook.",
+      "version": "0.3.0"
+    }
+  ]
+}

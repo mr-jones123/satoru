@@ -70,11 +70,25 @@ class ExpireOp:
 
 
 @dataclass(frozen=True)
+class NoteOp:
+    slug: str
+    text: str
+    source: str
+    entity: str | None = None
+
+
+@dataclass(frozen=True)
+class RetractNoteOp:
+    slug: str
+    entity: str | None = None
+
+
+@dataclass(frozen=True)
 class NoneOp:
     pass
 
 
-type Op = EntityOp | SetOp | RetractOp | EventOp | LinkOp | MergeOp | ExpireOp | NoneOp
+type Op = EntityOp | SetOp | RetractOp | EventOp | LinkOp | MergeOp | ExpireOp | NoteOp | RetractNoteOp | NoneOp
 
 OP_TYPES: dict[str, type] = {
     "entity": EntityOp,
@@ -84,10 +98,12 @@ OP_TYPES: dict[str, type] = {
     "link": LinkOp,
     "merge": MergeOp,
     "expire": ExpireOp,
+    "note": NoteOp,
+    "retract_note": RetractNoteOp,
     "none": NoneOp,
 }
 _OP_NAMES = {cls: name for name, cls in OP_TYPES.items()}
-_OPTIONAL = {(EventOp, "entity")}
+_OPTIONAL = {(EventOp, "entity"), (NoteOp, "entity"), (RetractNoteOp, "entity")}
 
 
 def _json_name(name: str) -> str:
@@ -97,6 +113,7 @@ def _json_name(name: str) -> str:
 _CHOICES = (
     (EntityOp, "type", ENTITY_TYPES),
     (SetOp, "source", SOURCES),
+    (NoteOp, "source", SOURCES),
     (EventOp, "kind", EVENT_KINDS),
 )
 
@@ -104,6 +121,8 @@ _CHOICES = (
 def _check(op: Op) -> None:
     if isinstance(op, EntityOp) and op.id != build_slug(op.id):
         raise OpError(f"entity id {op.id!r} is not a slug (lowercase words joined by hyphens).")
+    if isinstance(op, (NoteOp, RetractNoteOp)) and op.slug != build_slug(op.slug):
+        raise OpError(f"note slug {op.slug!r} is not a slug (lowercase words joined by hyphens).")
     for cls, attr, allowed in _CHOICES:
         if isinstance(op, cls) and getattr(op, attr) not in allowed:
             raise OpError(f"{attr} {getattr(op, attr)!r} is not one of {list(allowed)}.")
@@ -178,6 +197,23 @@ def parse_ops(text: str) -> tuple[Op, ...]:
     if not ops:
         raise OpError("the completion holds no op.")
     return ops
+
+
+def parse_ops_input(raw: str | list[dict]) -> tuple[Op, ...]:
+    """Parse ops from either a JSONL string or a list of op dicts (as passed to MCP ``commit``)."""
+    if isinstance(raw, str):
+        return parse_ops(raw)
+    if not isinstance(raw, list) or not raw:
+        raise OpError("ops must be a non-empty list of op objects or a JSONL string.")
+    ops: list[Op] = []
+    for n, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise OpError(f"op {n}: not a JSON object.")
+        try:
+            ops.append(_build_op(dict(item)))
+        except OpError as err:
+            raise OpError(f"op {n}: {err}") from err
+    return tuple(ops)
 
 
 def format_op(op: Op) -> str:

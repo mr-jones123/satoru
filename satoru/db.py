@@ -8,7 +8,20 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from satoru.ops import EntityOp, EventOp, ExpireOp, LinkOp, MergeOp, NoneOp, Op, OpError, RetractOp, SetOp
+from satoru.ops import (
+    EntityOp,
+    EventOp,
+    ExpireOp,
+    LinkOp,
+    MergeOp,
+    NoneOp,
+    NoteOp,
+    Op,
+    OpError,
+    RetractNoteOp,
+    RetractOp,
+    SetOp,
+)
 
 ACTORS = ("remember", "dream", "user", "import")
 KEYS: dict[str, tuple[str, ...]] = {
@@ -57,7 +70,20 @@ CREATE TRIGGER records_no_update BEFORE UPDATE ON records BEGIN SELECT RAISE(ABO
 CREATE TRIGGER records_no_delete BEFORE DELETE ON records BEGIN SELECT RAISE(ABORT, 'records is append-only'); END;
 """
 
-MIGRATIONS: tuple[tuple[int, str, str], ...] = ((1, "001_core", _CORE),)
+_EMBEDDINGS_CACHE = """
+CREATE TABLE embeddings (
+    table_name TEXT NOT NULL,
+    row_id INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (table_name, row_id)
+);
+"""
+
+MIGRATIONS: tuple[tuple[int, str, str], ...] = (
+    (1, "001_core", _CORE),
+    (2, "002_embeddings_cache", _EMBEDDINGS_CACHE),
+)
 
 _INSERT = {
     "entities": "INSERT INTO entities (hash, parent_hash, session, at, actor, op, entity_id, name, type, aliases, merged_into) VALUES (:hash, :parent_hash, :session, :at, :actor, :op, :entity_id, :name, :type, :aliases, :merged_into)",
@@ -102,15 +128,26 @@ class EventState:
     expires_session: int | None
 
 
+@dataclass(frozen=True)
+class NoteRow:
+    text: str
+    source: str
+    session: int
+    at: str
+
+
 @dataclass
 class State:
     """The current state, keys in the order they first appeared. ``facts`` holds each live fact's rows since its
-    last retraction, oldest first; ``heads`` the latest hash per table and key."""
+    last retraction, oldest first; ``notes`` holds versioned prose rules/notes; ``pending_reviews`` holds unreviewed
+    transcript diff packets; ``heads`` the latest hash per table and key."""
 
     entities: dict[str, EntityState] = field(default_factory=dict)
     facts: dict[tuple[str, str], list[FactRow]] = field(default_factory=dict)
     events: dict[str, EventState] = field(default_factory=dict)
     links: dict[tuple[str, str, str], None] = field(default_factory=dict)
+    notes: dict[tuple[str | None, str], list[NoteRow]] = field(default_factory=dict)
+    pending_reviews: dict[str, dict] = field(default_factory=dict)
     heads: dict[tuple, str] = field(default_factory=dict)
 
     def live_entities(self) -> dict[str, EntityState]:
@@ -119,6 +156,10 @@ class State:
     def value(self, entity: str, attribute: str) -> str | None:
         rows = self.facts.get((entity, attribute))
         return rows[-1].value if rows else None
+
+    def note_text(self, entity: str | None, slug: str) -> str | None:
+        rows = self.notes.get((entity, slug))
+        return rows[-1].text if rows else None
 
     def live_events(self, session: int) -> dict[str, EventState]:
         """Events that have not expired before ``session``."""
@@ -130,6 +171,8 @@ class State:
             {k: list(v) for k, v in self.facts.items()},
             dict(self.events),
             dict(self.links),
+            {k: list(v) for k, v in self.notes.items()},
+            dict(self.pending_reviews),
             dict(self.heads),
         )
 
@@ -157,6 +200,26 @@ class State:
             )
         elif table == "links":
             self.links[(row["src"], row["relation"], row["dst"])] = None
+        elif table == "records":
+            rtype = row["type"]
+            if rtype == "note":
+                payload = json.loads(row["data"]) if row["data"] else {}
+                entity, slug = payload.get("entity"), payload.get("slug")
+                if slug is None:
+                    prefix, _, slug = row["key"].partition(":")
+                    entity = None if prefix == "global" else prefix
+                nkey = (entity, slug)
+                if row["op"] == "retract":
+                    self.notes.pop(nkey, None)
+                else:
+                    self.notes.setdefault(nkey, []).append(
+                        NoteRow(payload["text"], payload["source"], row["session"], row["at"])
+                    )
+            elif rtype == "pending_review":
+                if row["op"] == "retract":
+                    self.pending_reviews.pop(row["key"], None)
+                else:
+                    self.pending_reviews[row["key"]] = json.loads(row["data"]) if row["data"] else {}
 
 
 def row_hash(table: str, row: dict) -> str:
@@ -258,6 +321,25 @@ class _Planner:
             expires_session=self.session,
         )
 
+    def apply_note(self, op: NoteOp) -> None:
+        if op.entity is not None:
+            self.entity(op.entity)
+        key = f"{op.entity or 'global'}:{op.slug}"
+        known = (op.entity, op.slug) in self.state.notes
+        data = json.dumps(
+            {"entity": op.entity, "slug": op.slug, "text": op.text, "source": op.source}, ensure_ascii=False
+        )
+        self.emit("records", "set" if known else "add", type="note", key=key, data=data)
+
+    def apply_retractnote(self, op: RetractNoteOp) -> None:
+        if op.entity is not None:
+            self.entity(op.entity)
+        if (op.entity, op.slug) not in self.state.notes:
+            raise OpError(f"no note {op.slug!r} on {op.entity or 'global'!r} to retract.")
+        key = f"{op.entity or 'global'}:{op.slug}"
+        data = json.dumps({"entity": op.entity, "slug": op.slug}, ensure_ascii=False)
+        self.emit("records", "retract", type="note", key=key, data=data)
+
     def apply_none(self, op: NoneOp) -> None:
         """A ``none`` op appends nothing."""
 
@@ -340,6 +422,45 @@ class MemoryDB:
             self.conn.execute("ROLLBACK")
             raise
         return planner.state
+
+    def append_record(
+        self, *, rtype: str, key: str, op: str, data: dict | None, session: int, at: str, actor: str = "dream"
+    ) -> State:
+        """Append one hash-chained row to ``records`` (used for pending_review queue)."""
+        if actor not in ACTORS:
+            raise ValueError(f"actor {actor!r} is not one of {list(ACTORS)}.")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            planner = _Planner(self.state(), session, at, actor)
+            payload = json.dumps(data, ensure_ascii=False) if data is not None else None
+            planner.emit("records", op, type=rtype, key=key, data=payload)
+            for table, row in planner.rows:
+                self.conn.execute(_INSERT[table], row)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        return planner.state
+
+    def get_embeddings(self, model: str) -> dict[tuple[str, int], bytes]:
+        rows = self.conn.execute(
+            "SELECT table_name, row_id, vector FROM embeddings WHERE model = ?", (model,)
+        ).fetchall()
+        return {(r["table_name"], r["row_id"]): bytes(r["vector"]) for r in rows}
+
+    def put_embeddings(self, model: str, items: list[tuple[str, int, bytes]]) -> None:
+        if not items:
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO embeddings (table_name, row_id, model, vector) VALUES (?, ?, ?, ?)",
+                [(table, row_id, model, vec) for table, row_id, vec in items],
+            )
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
 
 
 def _split_sql(sql: str) -> list[str]:

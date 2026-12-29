@@ -91,7 +91,7 @@ def rpc(url, method, params=None, msg_id=1):
 def test_mcp_over_http_end_to_end(satoru):
     assert rpc(satoru, "initialize")["protocolVersion"] == "2025-06-18"
     names = [tool["name"] for tool in rpc(satoru, "tools/list")["tools"]]
-    assert names == ["recall", "remember", "history", "notes"]
+    assert names == ["recall", "check_memory", "commit", "remember", "history", "notes"]
     stored = rpc(satoru, "tools/call", {"name": "remember", "arguments": {"transcript": "user: billing is on 8080"}})
     assert stored["isError"] is False and stored["content"][0]["text"].startswith("session 1: stored")
     recalled = rpc(satoru, "tools/call", {"name": "recall", "arguments": {"query": "billing port"}})

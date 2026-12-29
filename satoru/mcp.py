@@ -1,4 +1,5 @@
-"""The MCP tools (recall, remember, history, notes) and the JSON-RPC 2.0 handler both transports share."""
+"""The MCP tools (recall, check_memory, commit, remember, history, notes) and the JSON-RPC 2.0 handler both
+transports share."""
 
 import json
 from typing import Any
@@ -11,8 +12,9 @@ PROTOCOL_VERSION = "2025-06-18"
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "recall",
-        "description": "Read the memory: every stored row (entities, facts with their history, events, links), oldest "
-        "first. A large memory is cut to the entities that best match the query.",
+        "description": "Read the memory: every stored row (entities, facts with history, notes, events, links), "
+        "oldest first. A large memory is cut to the entities that best match the query (hybrid BM25 + semantic). "
+        "Includes any pending reviews queued from an abrupt previous session.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -23,12 +25,69 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "remember",
-        "description": "Store what a future session needs from this one. Pass the session transcript as "
-        "`user:`/`assistant:`/`tool:` lines. The writer model never stores credentials.",
+        "name": "check_memory",
+        "description": "Compare candidate claims from the current session against stored SQLite memory using a local "
+        "non-generative Qwen3 comparator. Writes nothing; returns a compact diff packet with verbatim SQLite rows, "
+        "conflict/novelty scores, and entity merge hints so you can decide what to commit.",
         "inputSchema": {
             "type": "object",
-            "properties": {"transcript": {"type": "string", "description": "the session to remember"}},
+            "properties": {
+                "claims": {
+                    "type": "array",
+                    "description": "Candidate claims as strings or {claim, evidence} objects",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "claim": {"type": "string"},
+                                    "evidence": {"type": "string"},
+                                },
+                                "required": ["claim"],
+                            },
+                        ]
+                    },
+                },
+            },
+            "required": ["claims"],
+        },
+    },
+    {
+        "name": "commit",
+        "description": "Validate and atomically commit memory operations (entity, set, retract, note, retract_note, "
+        "event, link, merge, expire) to the append-only SQLite store. Credentials are automatically blocked.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ops": {
+                    "description": "Array of op JSON objects or newline-delimited JSON ops",
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "object"}},
+                        {"type": "string"},
+                    ],
+                },
+                "actor": {
+                    "type": "string",
+                    "enum": ["user", "dream", "remember", "import"],
+                    "description": "who initiated the commit (default: user)",
+                },
+                "resolve_pending": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "optional pending_review keys (e.g. 'session:3') to mark resolved",
+                },
+            },
+            "required": ["ops"],
+        },
+    },
+    {
+        "name": "remember",
+        "description": "Scan a raw session transcript (`user:`/`assistant:`/`tool:` lines) for candidate changes and "
+        "queue flagged diffs in pending_review for the next session (or apply via legacy writer if configured).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"transcript": {"type": "string", "description": "the session transcript"}},
             "required": ["transcript"],
         },
     },
@@ -66,6 +125,10 @@ class McpHandler:
         self.memory = memory
         self.tools = {
             "recall": lambda query, k=None: memory.recall(query, k, RECALL_CHARS),
+            "check_memory": lambda claims: memory.check_memory(claims),
+            "commit": lambda ops, actor="user", resolve_pending=None: memory.commit(
+                ops, actor=actor, resolve_pending=resolve_pending
+            ),
             "remember": lambda transcript: memory.remember(transcript),
             "history": lambda entity: memory.history(entity),
             "notes": lambda: memory.notes(),

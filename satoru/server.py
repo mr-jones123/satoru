@@ -36,11 +36,11 @@ def writer_ready(upstream: str) -> bool:
 class SatoruServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], mcp: McpHandler, upstream: str) -> None:
-        """``upstream`` is the writer's base URL without ``/v1``."""
+    def __init__(self, address: tuple[str, int], mcp: McpHandler, upstream: str | None = None) -> None:
+        """``upstream`` is an optional legacy writer base URL without ``/v1``."""
         super().__init__(address, _Handler)
         self.mcp = mcp
-        self.upstream = upstream.rstrip("/")
+        self.upstream = upstream.rstrip("/") if upstream else None
 
     def serve_in_thread(self) -> threading.Thread:
         thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -76,10 +76,14 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         route = self._route()
         if route == "/health":
-            self._json(200, {"ok": True, "writer": "ready" if writer_ready(self.server.upstream) else "starting"})
+            if self.server.upstream:
+                self._json(200, {"ok": True, "writer": "ready" if writer_ready(self.server.upstream) else "starting"})
+            else:
+                comp = self.server.mcp.memory.comparator
+                self._json(200, {"ok": True, "comparator": comp.model_id if comp else "disabled"})
         elif route == "/mcp":
             self._send(405)
-        elif route == "/v1":
+        elif route == "/v1" and self.server.upstream:
             self._proxy(b"")
         else:
             self._json(404, {"error": f"no route {route}"})
@@ -88,7 +92,7 @@ class _Handler(BaseHTTPRequestHandler):
         route = self._route()
         if route == "/mcp":
             self._mcp()
-        elif route == "/v1":
+        elif route == "/v1" and self.server.upstream:
             self._proxy(self._body())
         else:
             self._json(404, {"error": f"no route {route}"})

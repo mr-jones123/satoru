@@ -1,0 +1,8 @@
+{
+  "name": "satoru",
+  "version": "0.3.0",
+  "description": "Local-first agent memory: non-generative MLX Qwen3 comparator + append-only SQLite store behind MCP.",
+  "repository": "https://github.com/mr-jones123/satoru",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "mcp", "sqlite", "mlx", "agent-memory"]
+}

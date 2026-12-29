@@ -5,7 +5,7 @@ rows and links do not render. ``render_rows`` is the row log the reader recalls 
 import json
 from itertools import pairwise
 
-from satoru.db import FactRow, MemoryDB, State
+from satoru.db import FactRow, MemoryDB, NoteRow, State
 from satoru.ops import build_slug
 
 INDEX_PATH = "MEMORY.md"
@@ -26,19 +26,35 @@ def _fact_bullet(attribute: str, rows: list[FactRow]) -> str:
     return f"- {attribute}: {current.value} (session {current.session}, {current.at}){history}"
 
 
+def _note_bullet(slug: str, rows: list[NoteRow]) -> str:
+    current = rows[-1]
+    return f"- [{slug}] {current.text} (session {current.session}, {current.at})"
+
+
 def render_store(state: State) -> dict[str, str]:
-    """``state`` as ``dict[path, text]``, entities and facts in the order they were first written."""
+    """``state`` as ``dict[path, text]``, entities and facts/notes in the order they were first written."""
     index_lines = ["# Memory"]
     store: dict[str, str] = {}
+    global_notes = [(slug, rows) for (owner, slug), rows in state.notes.items() if owner is None]
+    if global_notes:
+        store["notes/global.md"] = "\n".join(["# Global Rules & Notes", *(_note_bullet(s, r) for s, r in global_notes)]) + "\n"
+        index_lines.append(
+            f"- [Global Rules & Notes](notes/global.md): Holds: {', '.join(s for s, _ in global_notes)}"
+        )
     for entity in state.live_entities().values():
         facts = [(attribute, rows) for (owner, attribute), rows in state.facts.items() if owner == entity.id]
-        if not facts:
+        notes = [(slug, rows) for (owner, slug), rows in state.notes.items() if owner == entity.id]
+        if not facts and not notes:
             continue
         path = f"notes/{build_slug(entity.name)}.md"
         if path in store:
             path = f"notes/{build_slug(entity.name)}-{entity.id}.md"
-        store[path] = "\n".join([f"# {entity.name}", *(_fact_bullet(a, rows) for a, rows in facts)]) + "\n"
-        summary = build_index_summary(entity.aliases, [attribute for attribute, _ in facts])
+        lines = [f"# {entity.name}", *(_fact_bullet(a, rows) for a, rows in facts)]
+        if notes:
+            lines.append("## Notes")
+            lines.extend(_note_bullet(slug, rows) for slug, rows in notes)
+        store[path] = "\n".join(lines) + "\n"
+        summary = build_index_summary(entity.aliases, [a for a, _ in facts] + [s for s, _ in notes])
         index_lines.append(f"- [{entity.name}]({path}): {summary}")
     return {INDEX_PATH: "\n".join(index_lines) + "\n", **store}
 
@@ -62,19 +78,31 @@ ROWS_HEADER = """# SQLite memory: every row the store holds, oldest first
 Each row is `[session N, date] op ...`. A `set` replaces the earlier value of the same fact, which stays listed as
 history; a `retract` removes a fact; an event with an expiry was true only until that session."""
 
-TABLES = ("entities", "semantic", "episodic", "links")
+TABLES = ("entities", "semantic", "episodic", "links", "records")
 
 
 def row_entities(table: str, row: dict) -> tuple[str, ...]:
     """The entity ids a row is about."""
     if table == "links":
         return (row["src"], row["dst"])
+    if table == "records":
+        if row.get("type") != "note":
+            return ()
+        payload = json.loads(row["data"]) if row.get("data") else {}
+        ent = payload.get("entity")
+        return (ent,) if ent else ()
     return (row["entity_id"],) if row.get("entity_id") else ()
 
 
 def ordered_rows(db: MemoryDB) -> list[tuple[str, dict]]:
-    """Every row as ``(table, row)``, by session, an entity row before the facts of its session, then by row id."""
-    rows = [(row["session"], row["row_id"], table, row) for table in TABLES for row in db.rows(table)]
+    """Every memory row as ``(table, row)``, by session, an entity row before the facts of its session, then by row
+    id. Internal ``pending_review`` records are excluded."""
+    rows = []
+    for table in TABLES:
+        for row in db.rows(table):
+            if table == "records" and row.get("type") != "note":
+                continue
+            rows.append((row["session"], row["row_id"], table, row))
     return [(table, row) for _, _, table, row in sorted(rows, key=lambda r: (r[0], r[2] != "entities", r[1]))]
 
 
@@ -89,9 +117,71 @@ def row_line(table: str, row: dict) -> str:
         about = f" about {row['entity_id']}" if row["entity_id"] else ""
         expiry = f" (true only until session {row['expires_session']})" if row["expires_session"] is not None else ""
         return f"{when} {row['kind']}{about}: {row['text']}{expiry}"
+    if table == "records":
+        payload = json.loads(row["data"]) if row.get("data") else {}
+        entity = payload.get("entity") or "global"
+        slug = payload.get("slug") or row["key"]
+        text = payload.get("text")
+        return f"{when} note {entity} [{slug}]" + (f": {text}" if text is not None else "")
     return f"{when} link {row['src']} -{row['relation']}-> {row['dst']}"
 
 
 def render_rows(rows: list[tuple[str, dict]]) -> str:
     """``rows`` as one chronological log under ``ROWS_HEADER``."""
     return ROWS_HEADER + "\n" + ("\n".join(row_line(t, r) for t, r in rows) or "(empty)")
+
+
+def render_diff_packet(
+    *,
+    total_claims: int,
+    findings: list[dict],
+    hints: list[str],
+    skipped_same: list[dict],
+    blocked_secrets: list[dict],
+) -> str:
+    """Render a compact Markdown diff packet for the session model with verbatim SQLite & session evidence."""
+    counts: dict[str, int] = {}
+    for item in findings:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+    summary_parts = [f"{counts[k]} {k}" for k in ("conflict", "uncertain", "novel") if counts.get(k)]
+    if skipped_same:
+        summary_parts.append(f"{len(skipped_same)} already known omitted")
+    if blocked_secrets:
+        summary_parts.append(f"{len(blocked_secrets)} blocked by secret gate")
+    summary = ", ".join(summary_parts) or "nothing to review"
+    lines = [f"# Memory check ({total_claims} checked: {summary})"]
+
+    for idx, item in enumerate(findings, 1):
+        status = item["status"].upper()
+        scores = item.get("scores")
+        score_str = (
+            f" (changed {scores['changed']:.2f} | same {scores['same']:.2f} | other {scores['other']:.2f})"
+            if scores
+            else ""
+        )
+        lines.append(f"\n## {idx}. {status}{score_str}")
+        lines.append(f"- **Claim**: {item['claim']}")
+        if item.get("evidence"):
+            lines.append(f"- **Session evidence**: {item['evidence']}")
+        if item.get("stored"):
+            lines.append(f"- **Stored memory**: `{item['stored']}`")
+        if item.get("entities"):
+            lines.append("- **Closest existing entities**:")
+            for ent in item["entities"]:
+                lines.append(f"  - {ent}")
+        if item.get("suggestion"):
+            lines.append(f"- **Suggested action**: {item['suggestion']}")
+
+    if hints:
+        lines.append("\n## Maintenance hints")
+        for h in hints:
+            lines.append(f"- {h}")
+
+    if skipped_same or blocked_secrets:
+        lines.append("\n## Skipped")
+        for s in skipped_same:
+            lines.append(f"- Already in memory (`{s['stored']}`, same {s['score']:.2f}).")
+        for b in blocked_secrets:
+            lines.append(f"- Blocked by secret gate ({b['kind']}).")
+
+    return "\n".join(lines)
