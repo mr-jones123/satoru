@@ -55,8 +55,19 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "commit",
-        "description": "Validate and atomically commit memory operations (entity, set, retract, note, retract_note, "
-        "event, link, merge, expire) to the append-only SQLite store. Credentials are automatically blocked.",
+        "description": "Validate and atomically commit memory operations to the append-only SQLite store (all-or-nothing; "
+        "credentials are automatically blocked). Declare an entity with `entity` before its first `set`, `note`, "
+        "`event`, or `link`. Exact op schemas:\n"
+        "- entity: {op:'entity', id:'<slug>', name:'<str>', type:'host|service|project|person|file|decision|other', aliases:['<str>']}\n"
+        "- set: {op:'set', entity:'<slug>', attribute:'<str>', value:'<str>', source:'user|assistant|tool'}\n"
+        "- retract: {op:'retract', entity:'<slug>', attribute:'<str>'}\n"
+        "- note: {op:'note', slug:'<slug>', text:'<str>', source:'user|assistant|tool', entity?:'<slug>'}\n"
+        "- retract_note: {op:'retract_note', slug:'<slug>', entity?:'<slug>'}\n"
+        "- event: {op:'event', text:'<str>', kind:'event|state|secret_shared', entity?:'<slug>'}\n"
+        "- link: {op:'link', src:'<slug>', relation:'<str>', dst:'<slug>'}\n"
+        "- merge: {op:'merge', from:'<slug>', into:'<slug>'}\n"
+        "- expire: {op:'expire', event:'<event_id>'}\n"
+        "All `id` and `slug` values must be lowercase words joined by hyphens (e.g. 'billing-api').",
         "inputSchema": {
             "type": "object",
             "properties": {
