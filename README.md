@@ -45,7 +45,11 @@ The store is `~/.satoru/memory.db`; set `SATORU_HOME` to move it.
 
 ## Connect a coding agent
 
-### Option 1: Install as a Plugin / Marketplace bundle (MCP + workflow skill + hook)
+### Option 1: Install as a Plugin / Marketplace bundle (zero-setup via `uvx`)
+
+The plugin bundles the MCP config, workflow skill, and `SessionEnd` hook. On first use, `uvx` installs `satoru[mlx]`
+automatically and `satoru mcp` auto-starts the local MLX server on port `7272` in the background (shared across
+sessions; log at `~/.satoru/server.log`).
 
 **Claude Code:**
 ```text

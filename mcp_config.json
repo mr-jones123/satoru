@@ -1,7 +1,15 @@
 {
   "mcpServers": {
     "satoru": {
-      "url": "http://127.0.0.1:7272/mcp"
+      "command": "uvx",
+      "args": [
+        "--python",
+        "3.12",
+        "--from",
+        "git+https://github.com/mr-jones123/satoru[mlx]",
+        "satoru",
+        "mcp"
+      ]
     }
   }
 }

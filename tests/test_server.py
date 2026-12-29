@@ -162,6 +162,6 @@ def test_mcp_bridge_round_trips_a_line(satoru):
 def test_mcp_bridge_says_to_start_the_server(monkeypatch, capsys):
     url = f"http://127.0.0.1:{cli.free_port()}"
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}) + "\n"))
-    assert cli.main(["mcp", "--url", url]) == 0
+    assert cli.main(["mcp", "--no-autostart", "--url", url]) == 0
     reply = json.loads(capsys.readouterr().out)
     assert reply["id"] == 3 and "run satoru start" in reply["error"]["message"]

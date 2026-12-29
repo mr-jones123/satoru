@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "satoru remember --from-hook"
+            "command": "uvx --python 3.12 --from git+https://github.com/mr-jones123/satoru[mlx] satoru remember --from-hook"
           }
         ]
       }

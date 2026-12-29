@@ -3,6 +3,7 @@ one local port; ``mcp`` bridges a stdio harness to it; ``remember``, ``recall`` 
 terminal, and ``remember --from-hook`` is the Claude Code SessionEnd hook."""
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -148,8 +150,47 @@ def post_mcp(url: str, line: str, timeout: float = 900) -> str | None:
         return None if response.status == 202 else response.read().decode()
 
 
+def server_healthy(url: str, timeout: float = 1.5) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=timeout) as response:
+            return response.status == 200
+    except (OSError, urllib.error.URLError):
+        return False
+
+
+def ensure_server_running(url: str, *, timeout: float = 90.0) -> bool:
+    """If ``url`` is a local satoru server that is not yet listening, start it detached in the background (guarded by
+    a lockfile so concurrent clients do not race) and wait until ``/health`` answers."""
+    if server_healthy(url):
+        return True
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.hostname not in ("127.0.0.1", "localhost"):
+        return False
+    port = parsed.port or PORT
+    home().mkdir(parents=True, exist_ok=True)
+    with (home() / "server.start.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if server_healthy(url):
+            return True
+        argv = [sys.executable, "-m", "satoru.cli", "start", "--port", str(port)]
+        with (home() / "server.log").open("a") as log:
+            log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} auto-starting satoru on port {port}\n")
+            log.flush()
+            proc = subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if server_healthy(url):
+                return True
+            if proc.poll() is not None:
+                return False
+            time.sleep(0.25)
+    return False
+
+
 def mcp(args: argparse.Namespace) -> int:
-    """Relay each stdin line to the server and write its answer as one line."""
+    """Relay each stdin line to the server (auto-starting it locally if needed) and write its answer as one line."""
+    if not getattr(args, "no_autostart", False):
+        ensure_server_running(args.url)
     for line in sys.stdin:
         if not line.strip():
             continue
@@ -249,6 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name, help=text)
         command.add_argument("--url", default=URL, help="the running satoru server")
         command.set_defaults(run=run)
+    commands.choices["mcp"].add_argument(
+        "--no-autostart", action="store_true", help="do not auto-start a local satoru server if none is running"
+    )
     commands.choices["check"].add_argument("claims", nargs="+", help="one or more candidate claims to check")
     remember_args = commands.choices["remember"]
     source = remember_args.add_mutually_exclusive_group(required=True)

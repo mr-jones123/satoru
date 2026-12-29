@@ -87,3 +87,27 @@ def test_hook_without_a_transcript_fails(tmp_path, monkeypatch):
 def test_remember_needs_a_source():
     with pytest.raises(SystemExit):
         satoru.build_parser().parse_args(["remember"])
+
+
+def test_ensure_server_running_spawns_once_and_waits(tmp_path, monkeypatch):
+    started = []
+    checks = iter([False, False, True])
+
+    class FakeProc:
+        def poll(self):
+            return None
+
+    def fake_popen(argv, **kwargs):
+        started.append((argv, kwargs))
+        return FakeProc()
+
+    monkeypatch.setenv("SATORU_HOME", str(tmp_path))
+    monkeypatch.setattr(satoru, "server_healthy", lambda url, timeout=1.5: next(checks, True))
+    monkeypatch.setattr(satoru.subprocess, "Popen", fake_popen)
+
+    assert satoru.ensure_server_running("http://127.0.0.1:7299", timeout=5) is True
+    assert len(started) == 1
+    argv, kwargs = started[0]
+    assert argv[-3:] == ["start", "--port", "7299"]
+    assert kwargs["start_new_session"] is True
+    assert "auto-starting satoru on port 7299" in (tmp_path / "server.log").read_text()
