@@ -8,6 +8,33 @@ stays the sole authority for deciding what is true, durable, and worth committin
 Rows are never updated or deleted, and each row's SHA-256 hash chains to the row it replaced. Credentials are blocked
 by a local secret gate before comparison or commit.
 
+## Demos
+
+Recorded live against local `mlx-community/Qwen3-0.6B-8bit` using [VHS](https://github.com/charmbracelet/vhs) and
+reproducible bash scripts (see [`demo/`](demo/README.md) to re-record).
+
+### Antigravity (`agy`) — Cross-session memory, conflict detection & secret blocking
+
+Session 1 commits project facts and rules via Satoru MCP (`recall` → `check_memory` → `commit`); a brand-new Session 2
+recalls them across sessions, detects a port change (`8080` → `9090`), skips an injected API key, and appends a
+SHA-256 hash-chained row:
+
+![Antigravity + Satoru cross-session memory demo](demo/satoru-antigravity.gif)
+
+### Local MLX Qwen3-0.6B comparator, secret gate & SHA-256 history
+
+One non-generative prefill pass checks four claims at once (`CONFLICT`, `NOVEL`, `Skipped` duplicate, and credential
+blocked by the local secret gate), then commits and prints the append-only hash chain:
+
+![Satoru core CLI and Qwen3-0.6B comparator demo](demo/satoru-core.gif)
+
+### Claude Code `SessionEnd` hook — Abrupt-exit catch-up into `pending_review`
+
+When a Claude Code session exits before committing, [`hooks/hooks.json`](hooks/hooks.json) scans the `.jsonl`
+transcript into `pending_review` without mutating main memory until the next session recalls and approves it:
+
+![Claude Code SessionEnd hook catch-up demo](demo/satoru-claude-hook.gif)
+
 ## How it works (v0.3)
 
 1. **`recall(query)`** — Reads the chronological row log (hybrid BM25 + dense semantic ranking when over budget) and
